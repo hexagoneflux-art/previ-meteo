@@ -80,16 +80,21 @@ _diag = [0]
 
 # ── réseau ────────────────────────────────────────────────────────────
 def get(url, params):
-    """GET avec limite ≈ 80 req/min, reprise sur 429. None si 400/404 (échéance absente)."""
+    """GET limité à ≈ 40 req/min (le portail coupe la connexion au-delà), reprise sur 429 et coupures réseau."""
     if FAUX:
         return faux_get(url, params)
-    for essai in range(4):
-        attente = 0.75 - (time.time() - _dernier[0])
+    for essai in range(6):
+        attente = 1.5 - (time.time() - _dernier[0])
         if attente > 0:
             time.sleep(attente)
         _dernier[0] = time.time()
-        r = requests.get(url, params=params, headers={"apikey": cle_api(url), "accept": "*/*"}, timeout=180)
-        if r.status_code == 429:
+        try:
+            r = requests.get(url, params=params, headers={"apikey": cle_api(url), "accept": "*/*"}, timeout=180)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            print(f"  ! coupure réseau (essai {essai + 1}/6), pause {30 * (essai + 1)} s : {type(e).__name__}")
+            time.sleep(30 * (essai + 1))
+            continue
+        if r.status_code in (429, 502, 503, 504):
             time.sleep(20 * (essai + 1))
             continue
         if r.status_code in (400, 404):
@@ -99,7 +104,7 @@ def get(url, params):
             return None
         r.raise_for_status()
         return r.content
-    raise RuntimeError("trop de réponses 429 : " + url)
+    raise RuntimeError("trop d'échecs (429 / réseau) : " + url)
 
 
 def url_wcs(m, action):
