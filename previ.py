@@ -4,8 +4,9 @@ Hexagone Flux — préparation des prévisions AROME + ARPEGE (Météo-France, A
 
 Pourquoi ce script : les API AROME/ARPEGE donnent des GRILLES (un paramètre, une échéance par appel),
 pas une prévision « pour un point ». On les télécharge ici, hors du site, on les ramène sur une grille
-de 0,05° (≈ 5 km) découpée en tuiles de 1° et on les dépose dans Cloudflare KV. La Function /api/meteo
-lit ensuite une seule tuile KV : plus aucun appel Météo-France, ni coordonnée de visiteur envoyée, à chaque visite.
+de 0,05° (≈ 5 km) découpée en tuiles de 1° écrites en fichiers, que le workflow publie sur un site
+Cloudflare Pages dédié. La Function /api/meteo
+lit ensuite une seule tuile : plus aucun appel Météo-France, ni coordonnée de visiteur envoyée, à chaque visite.
 
 Échéances (heure UTC absolue) :
   AROME  : +0 à +24 h toutes les heures, puis +27 à +48 h toutes les 3 h
@@ -14,19 +15,18 @@ lit ensuite une seule tuile KV : plus aucun appel Météo-France, ni coordonnée
 Secrets / variables d'environnement :
   MF_KEY_AROME, MF_KEY_ARPEGE              clés API du portail, une par API (en-tête « apikey »)
   MF_API_KEY                               (optionnel) clé unique de repli si le portail en donne une pour toutes les API
-  CF_ACCOUNT_ID, CF_KV_NAMESPACE_ID, CF_API_TOKEN   (jeton Cloudflare « Workers KV Storage : Edit »)
+  PREVI_URL                                adresse du site des tuiles (pour savoir si le run est déjà publié)
   HEURES_RUN                               (optionnel) heures UTC des runs publiés, défaut « 0,6,12,18 »
-                                           → 4 publications/jour × 177 écritures = 708 < 1 000 écritures/jour (limite KV gratuite)
   AROME_SERVICE, ARPEGE_SERVICE            (optionnel) identifiant du service WCS si le nom change
 
 Modes :
   python previ.py --discover               liste les couvertures disponibles (à lancer en premier)
   python previ.py --sonde                  un appel par modèle : vérifie clé, format GeoTIFF et valeurs (à lancer avant le run complet)
-  python previ.py --out dossier            écrit les tuiles en local au lieu de KV (test)
+  python previ.py --out dossier            dossier des tuiles (défaut « site »)
   python previ.py --selftest               test complet hors-ligne avec de fausses données
   python previ.py                          exécution normale (s'arrête vite s'il n'y a pas de nouveau run)
 """
-import argparse, base64, io, json, os, re, struct, sys, time
+import argparse, io, json, os, re, struct, sys, time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -124,7 +124,7 @@ def iso_ref(ref):  # 2026-10-25T09.00.00Z → datetime
 
 
 def derniere_ref(couv):
-    # on ne publie que les runs des heures HEURES_RUN (quota d'écritures KV gratuit : 1 000/jour)
+    # on ne publie que les runs des heures HEURES_RUN (limite les déploiements Pages)
     refs = sorted({r for n, r, _, _ in couv if n in PARAMS["t"]["pref"] and iso_ref(r).hour in HEURES_RUN})
     return refs[-1] if refs else None
 
@@ -283,41 +283,25 @@ def construire(series, temps, refs):
             yield cle_tuile(la0, lo0), b"HFP1" + struct.pack("<I", len(entete)) + entete + np.stack(blocs).tobytes()
 
 
-# ── Cloudflare KV (API REST) / disque ─────────────────────────────────
-CF = "https://api.cloudflare.com/client/v4"
-
-
-def kv_url(suite):
-    return f"{CF}/accounts/{os.environ['CF_ACCOUNT_ID']}/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/{suite}"
-
-
-def kv_entetes():
-    return {"Authorization": "Bearer " + os.environ["CF_API_TOKEN"]}
-
-
+# ── publication : fichiers statiques (déployés ensuite sur Cloudflare Pages par le workflow) ──
 def lire_meta(out):
+    """meta du dernier run publié : sur le site en ligne (PREVI_URL), sinon dans le dossier local."""
     try:
-        if out:
-            return json.load(open(os.path.join(out, "kv", "meta")))
-        r = requests.get(kv_url("values/meta"), headers=kv_entetes(), timeout=60)
-        return r.json() if r.status_code == 200 else {}
+        url = os.environ.get("PREVI_URL", "").rstrip("/")
+        if url:
+            r = requests.get(url + "/meta", timeout=60)
+            return r.json() if r.status_code == 200 else {}
+        return json.load(open(os.path.join(out, "meta")))
     except Exception:
         return {}
 
 
 def ecrire_lot(out, paires):
-    """paires : [(clé, octets)]. Une écriture KV par clé (quota gratuit : 1 000 / jour)."""
-    if out:
-        for k, v in paires:
-            chemin = os.path.join(out, "kv", k)
-            os.makedirs(os.path.dirname(chemin), exist_ok=True)
-            open(chemin, "wb").write(v)
-        return
-    for i in range(0, len(paires), 40):
-        corps = [{"key": k, "value": base64.b64encode(v).decode(), "base64": True} for k, v in paires[i:i + 40]]
-        r = requests.put(kv_url("bulk"), headers={**kv_entetes(), "Content-Type": "application/json"}, data=json.dumps(corps), timeout=300)
-        if r.status_code != 200 or not r.json().get("success", False):
-            raise RuntimeError(f"écriture KV refusée ({r.status_code}) : {r.text[:300]}")
+    """paires : [(nom, octets)], un fichier par tuile."""
+    os.makedirs(out, exist_ok=True)
+    for k, v in paires:
+        with open(os.path.join(out, k), "wb") as f:
+            f.write(v)
 
 
 # ── programme principal ───────────────────────────────────────────────
@@ -341,7 +325,7 @@ def principal(args):
     if not refs["arome"] and not refs["arpege"]:
         print("Aucun run aux heures publiées (HEURES_RUN) : rien à faire.")
         return 0
-    # ARPEGE sort ~1 h après AROME : on attend les deux du même cycle (sinon 2 publications = quota KV dépassé),
+    # ARPEGE sort ~1 h après AROME : on attend les deux du même cycle (sinon 2 déploiements par cycle),
     # sauf si le run AROME a plus de 6 h.
     if refs["arome"] and refs["arpege"] and not args.force:
         ra, rp = iso_ref(refs["arome"]), iso_ref(refs["arpege"])
@@ -392,8 +376,9 @@ def principal(args):
     paires = list(construire(series, temps, refs))
     ecrire_lot(args.out, paires)
     meta = {"ref": refs, "gen": datetime.now(timezone.utc).isoformat(), "echeances": len(temps), "params": sorted(series)}
-    ecrire_lot(args.out, [("meta", json.dumps(meta).encode())])  # écrit en dernier : le run n'est « vu » qu'une fois les tuiles en place
-    print(f"{len(paires)} tuiles publiées, {len(temps)} échéances, paramètres : {sorted(series)}")
+    # 404.html évite que Pages réponde une page par défaut pour une tuile absente
+    ecrire_lot(args.out, [("meta", json.dumps(meta).encode()), ("404.html", b"absent")])
+    print(f"{len(paires)} tuiles préparées, {len(temps)} échéances, paramètres : {sorted(series)}")
     return 0
 
 
@@ -428,7 +413,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--discover", action="store_true")
     ap.add_argument("--sonde", action="store_true", help="un appel par modèle pour vérifier clé, format et valeurs")
-    ap.add_argument("--out")
+    ap.add_argument("--out", default="site")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
