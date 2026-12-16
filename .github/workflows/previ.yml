@@ -2,10 +2,10 @@ name: previ-meteo
 
 # Un passage toutes les 30 min dans les fenêtres où les runs 00/06/12/18 h UTC deviennent disponibles
 # (AROME ~+3 h, ARPEGE ~+4 h) : 3-5 h, 9-11 h, 15-17 h et 21-23 h UTC, soit 24 passages par jour.
-# Chaque passage s'arrête en quelques secondes s'il n'y a rien de nouveau (aucune écriture KV).
+# Chaque passage s'arrête en quelques secondes s'il n'y a rien de nouveau (aucun déploiement).
 # Dépôt PUBLIC : minutes GitHub Actions gratuites et illimitées. Les workflows programmés sont
 # désactivés après 60 jours sans activité : voir keepalive.yml.
-# Seuls les runs de 00, 06, 12 et 18 h UTC sont publiés (4 × 177 écritures = 708/jour < 1 000, limite KV gratuite).
+# Seuls les runs de 00, 06, 12 et 18 h UTC sont publiés (≈ 4 déploiements Pages par jour).
 on:
   schedule:
     - cron: "0,30 3-5,9-11,15-17,21-23 * * *"
@@ -57,7 +57,17 @@ jobs:
         env:
           MF_KEY_AROME: ${{ secrets.MF_KEY_AROME }}
           MF_KEY_ARPEGE: ${{ secrets.MF_KEY_ARPEGE }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          PREVI_URL: https://hexagone-previ.pages.dev
         run: python previ.py ${{ inputs.force && '--force' || '' }}
+      - uses: actions/setup-node@v4
+        if: ${{ hashFiles('site/meta') != '' }}
+        with:
+          node-version: "22"
+      - name: Publier les tuiles sur Cloudflare Pages
+        if: ${{ hashFiles('site/meta') != '' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          npx --yes wrangler@4 pages project create hexagone-previ --production-branch=main || true
+          npx --yes wrangler@4 pages deploy site --project-name=hexagone-previ --branch=main
