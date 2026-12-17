@@ -76,6 +76,18 @@ def cle_api(url):
 FAUX = False
 _dernier = [0.0]
 _diag = [0]
+_DEBUT = time.time()
+BUDGET_S = 28 * 60      # au-delà on arrête proprement (le workflow coupe à 40 min)
+MAX_ECHECS = 6          # appels perdus tolérés avant de garder l'ancienne publication
+ESSAIS = 4
+
+
+class Abandon(Exception):
+    """Météo-France trop instable : on ne publie rien, le prochain passage réessaiera."""
+
+
+def avertir(msg):
+    print(f"::warning::{msg}")   # visible dans GitHub sans mettre le passage en échec
 
 
 # ── réseau ────────────────────────────────────────────────────────────
@@ -83,19 +95,23 @@ def get(url, params):
     """GET limité à ≈ 40 req/min (le portail coupe la connexion au-delà), reprise sur 429 et coupures réseau."""
     if FAUX:
         return faux_get(url, params)
-    for essai in range(6):
+    for essai in range(ESSAIS):
+        if time.time() - _DEBUT > BUDGET_S:
+            raise Abandon("temps maximum atteint")
         attente = 1.5 - (time.time() - _dernier[0])
         if attente > 0:
             time.sleep(attente)
         _dernier[0] = time.time()
         try:
-            r = requests.get(url, params=params, headers={"apikey": cle_api(url), "accept": "*/*"}, timeout=180)
+            r = requests.get(url, params=params, headers={"apikey": cle_api(url), "accept": "*/*"}, timeout=90)
         except (requests.ConnectionError, requests.Timeout) as e:
-            print(f"  ! coupure réseau (essai {essai + 1}/6), pause {30 * (essai + 1)} s : {type(e).__name__}")
-            time.sleep(30 * (essai + 1))
+            print(f"  ! coupure réseau (essai {essai + 1}/{ESSAIS}), pause {15 * (essai + 1)} s : {type(e).__name__}")
+            time.sleep(15 * (essai + 1))
             continue
-        if r.status_code in (429, 502, 503, 504):
-            time.sleep(20 * (essai + 1))
+        # 500 et « backend error » (même en 404) sont des pannes passagères : on réessaie
+        if r.status_code == 429 or r.status_code >= 500 or (r.status_code == 404 and "backend error" in r.text):
+            print(f"  ! HTTP {r.status_code} de Météo-France (essai {essai + 1}/{ESSAIS})")
+            time.sleep(15 * (essai + 1))
             continue
         if r.status_code in (400, 404):
             if "GetCoverage" in url and _diag[0] < 5:
@@ -104,7 +120,7 @@ def get(url, params):
             return None
         r.raise_for_status()
         return r.content
-    raise RuntimeError("trop d'échecs (429 / réseau) : " + url)
+    raise RuntimeError("Météo-France ne répond pas : " + url.split("/wcs/")[-1])
 
 
 def url_wcs(m, action):
@@ -338,13 +354,14 @@ def principal(args):
             print("ARPEGE du même cycle pas encore disponible : on attend le prochain passage.", refs)
             return 0
     meta = lire_meta(args.out)
-    if meta.get("ref") == refs and not args.force:
+    if meta.get("ref") == refs and meta.get("complet", True) and not args.force:
         print("Aucun nouveau run, rien à faire.", refs)
         return 0
     print("Runs retenus :", refs)
 
     series = {c: {} for c in PARAMS}
     temps_ok = set()
+    echecs = []
 
     def recuperer(modele, valide):
         ok = False
@@ -352,7 +369,16 @@ def principal(args):
             cid = choisir(couv[modele], cle, refs[modele], modele)
             if not cid:
                 continue
-            g = grille(modele, cid, cle, valide)
+            try:
+                g = grille(modele, cid, cle, valide)
+            except Abandon:
+                raise
+            except Exception as e:  # noqa: BLE001 — un appel perdu ne doit pas tout arrêter
+                echecs.append(f"{modele} {cle} {valide:%d/%m %H}h")
+                print(f"  ! perdu : {echecs[-1]} ({e})")
+                if len(echecs) > MAX_ECHECS:
+                    raise Abandon(f"{len(echecs)} appels perdus")
+                continue
             if g is None:
                 continue
             series[cle][valide] = convertir(cle, g)
@@ -372,15 +398,17 @@ def principal(args):
             recuperer("arpege", valide)
 
     if len(temps_ok) < 10:
-        print("Trop peu d'échéances récupérées : abandon, rien n'est publié.")
-        return 1
+        avertir("Trop peu d'échéances récupérées : rien n'est publié.")
+        return 0
     for t in set(series["u"]) & set(series["v"]):  # direction du vent depuis U et V
         series["wd"][t] = direction_vent(series["u"][t], series["v"][t]).astype("float32")
     series = {c: s_ for c, s_ in series.items() if s_ and not PARAMS[c].get("interne")}
     temps = sorted(temps_ok)
     paires = list(construire(series, temps, refs))
     ecrire_lot(args.out, paires)
-    meta = {"ref": refs, "gen": datetime.now(timezone.utc).isoformat(), "echeances": len(temps), "params": sorted(series)}
+    meta = {"ref": refs, "gen": datetime.now(timezone.utc).isoformat(), "echeances": len(temps), "params": sorted(series), "complet": not echecs}
+    if echecs:
+        avertir(f"Publication avec {len(echecs)} valeur(s) manquante(s), nouvel essai au prochain passage.")
     # 404.html évite que Pages réponde une page par défaut pour une tuile absente
     ecrire_lot(args.out, [("meta", json.dumps(meta).encode()), ("404.html", b"absent")])
     print(f"{len(paires)} tuiles préparées, {len(temps)} échéances, paramètres : {sorted(series)}")
@@ -428,4 +456,8 @@ if __name__ == "__main__":
         a.out, a.force = a.out or "/tmp/previ_selftest", True
         _dernier[0] = 1e18  # pas d'attente en test
         time.sleep = lambda s: None
-    sys.exit(principal(a))
+    try:
+        sys.exit(principal(a))
+    except Exception as e:  # noqa: BLE001
+        avertir(f"Mise à jour reportée, l'ancienne publication reste en ligne : {type(e).__name__} : {e}")
+        sys.exit(0)
