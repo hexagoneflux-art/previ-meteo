@@ -1,0 +1,60 @@
+name: previ-pi
+
+# AROME prévision immédiate : pluie toutes les 15 min sur 6 h. Un run par heure côté Météo-France ;
+# on publie toutes les 3 h pour rester sous la limite de déploiements Cloudflare Pages (avec previ-meteo ≈ 12 par jour).
+# Pour plus de fraîcheur, passer à "20 * * * *" (24 déploiements par jour, à vérifier avec votre quota).
+on:
+  schedule:
+    - cron: "25 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      discover:
+        description: "Lister les couvertures disponibles (1er test)"
+        type: boolean
+        default: false
+      sonde:
+        description: "Sonde : 1 appel (vérifie clé, format, valeurs)"
+        type: boolean
+        default: false
+      force:
+        description: "Forcer même sans nouveau run"
+        type: boolean
+        default: false
+
+concurrency:
+  group: previ-pi
+  cancel-in-progress: false
+
+jobs:
+  previ-pi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: AROME-PI
+        env:
+          MF_KEY_AROMEPI: ${{ secrets.MF_KEY_AROMEPI }}
+          PI_URL: https://hexagone-previ-pi.pages.dev
+        run: python previ.py --pi --out site-pi ${{ inputs.discover && '--discover' || '' }} ${{ inputs.sonde && '--sonde' || '' }} ${{ inputs.force && '--force' || '' }}
+      - uses: actions/setup-node@v4
+        if: ${{ hashFiles('site-pi/meta') != '' }}
+        with:
+          node-version: "22"
+      - name: Publier les tuiles sur Cloudflare Pages
+        if: ${{ hashFiles('site-pi/meta') != '' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          npx --yes wrangler@4 pages project create hexagone-previ-pi --production-branch=main || true
+          for essai in 1 2 3; do
+            npx --yes wrangler@4 pages deploy site-pi --project-name=hexagone-previ-pi --branch=main && exit 0
+            sleep 30
+          done
+          echo "::warning::Déploiement Cloudflare impossible après 3 essais"
