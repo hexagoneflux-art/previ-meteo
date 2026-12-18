@@ -87,7 +87,7 @@ FAUX = False
 _dernier = [0.0]
 _diag = [0]
 _DEBUT = time.time()
-BUDGET_S = 28 * 60      # au-delà on arrête proprement (le workflow coupe à 40 min)
+BUDGET_S = int(os.environ.get("BUDGET_MIN", "50")) * 60   # au-delà on arrête proprement (le workflow coupe à 55 min)
 MAX_ECHECS = 6          # appels perdus tolérés avant de garder l'ancienne publication
 ESSAIS = 4
 
@@ -409,13 +409,20 @@ def principal(args):
         return ok
 
     derniere_arome = None
-    if refs["arome"]:
-        for valide in echeances_arome(refs["arome"]):
-            if recuperer("arome", valide):
-                derniere_arome = valide
-    if refs["arpege"]:
-        for valide in echeances_arpege(refs["arpege"], derniere_arome):
-            recuperer("arpege", valide)
+    try:
+        if refs["arome"]:
+            for valide in echeances_arome(refs["arome"]):
+                if recuperer("arome", valide):
+                    derniere_arome = valide
+        if refs["arpege"]:
+            for valide in echeances_arpege(refs["arpege"], derniere_arome):
+                recuperer("arpege", valide)
+    except Abandon as e:
+        # temps ou pannes : on publie ce qu'on a (au moins 20 échéances) plutôt que de laisser les tuiles vieillir
+        if len(temps_ok) < 20:
+            raise
+        echecs.append(str(e))
+        avertir(f"Arrêt anticipé ({e}) : publication partielle de {len(temps_ok)} échéances.")
 
     if len(temps_ok) < 10:
         avertir("Trop peu d'échéances récupérées : rien n'est publié.")
