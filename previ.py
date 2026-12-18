@@ -19,6 +19,9 @@ Secrets / variables d'environnement :
   HEURES_RUN                               (optionnel) heures UTC des runs publiés, défaut « 0,6,12,18 »
   AROME_SERVICE, ARPEGE_SERVICE            (optionnel) identifiant du service WCS si le nom change
 
+AROME prévision immédiate (pluie toutes les 15 min, 0 à 6 h) : python previ.py --pi --out site-pi
+  (clé MF_KEY_AROMEPI, adresse du site des tuiles PI_URL, service AROMEPI_SERVICE si le nom change)
+
 Modes :
   python previ.py --discover               liste les couvertures disponibles (à lancer en premier)
   python previ.py --sonde                  un appel par modèle : vérifie clé, format GeoTIFF et valeurs (à lancer avant le run complet)
@@ -36,8 +39,13 @@ import tifffile
 BASE = "https://public-api.meteofrance.fr/public"
 MODELES = {
     "arome": {"chemin": "arome/1.0", "service": os.environ.get("AROME_SERVICE", "MF-NWP-HIGHRES-AROME-0025-FRANCE-WCS"), "periode": "PT1H"},
+    # prévision immédiate : 0 à 6 h par pas de 15 min, un run par heure (voir --pi)
+    "aromepi": {"chemin": "aromepi/1.0", "service": os.environ.get("AROMEPI_SERVICE", "MF-NWP-HIGHRES-AROMEPI-001-FRANCE-WCS"), "periode": "PT15M"},
     "arpege": {"chemin": "arpege/1.0", "service": os.environ.get("ARPEGE_SERVICE", "MF-NWP-GLOBAL-ARPEGE-005-EURAT-WCS"), "periode": "PT3H"},
 }
+
+PRINCIPAUX = ("arome", "arpege")   # run normal ; « aromepi » n'est utilisé qu'avec --pi
+PI_PARAMS = ("rain",)              # pluie à 15 min seulement (mm/h)
 
 # Grille de sortie : nœuds tous les 0,05° ; tuiles de 1° × 1° (20 × 20 points)
 STEP, N = 0.05, 20
@@ -66,6 +74,8 @@ HEURES_RUN = {int(h) for h in os.environ.get("HEURES_RUN", "0,6,12,18").split(",
 RE_ID = re.compile(r"^(.+?)___(\d{4}-\d\d-\d\dT\d\d\.\d\d\.\d\dZ)(?:_(P\w+))?$")
 def cle_api(url):
     """Clé du portail pour l'API appelée (une clé par API ; MF_API_KEY en repli)."""
+    if "/aromepi/" in url:
+        return os.environ.get("MF_KEY_AROMEPI") or os.environ.get("MF_API_KEY", "")
     if "/arome/" in url:
         return os.environ.get("MF_KEY_AROME") or os.environ.get("MF_API_KEY", "")
     if "/arpege/" in url:
@@ -144,6 +154,13 @@ def iso_ref(ref):  # 2026-10-25T09.00.00Z → datetime
     return datetime.strptime(ref, "%Y-%m-%dT%H.%M.%SZ").replace(tzinfo=timezone.utc)
 
 
+def duree_h(periode):
+    """« PT15M » → 0,25 ; « PT1H » → 1 ; « PT3H » → 3 (durée en heures)."""
+    mo = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?$", periode or "")
+    h = (int(mo.group(1) or 0) + int(mo.group(2) or 0) / 60) if mo else 0
+    return h or 1.0
+
+
 def derniere_ref(couv):
     # on ne publie que les runs des heures HEURES_RUN (limite les déploiements Pages)
     refs = sorted({r for n, r, _, _ in couv if n in PARAMS["t"]["pref"] and iso_ref(r).hour in HEURES_RUN})
@@ -215,7 +232,8 @@ def grille(modele, cid, cle, valide):
         return None
     g = echantillonner(*lire_tiff(brut))
     if PARAMS[cle].get("cumul"):
-        g = g / (3.0 if MODELES[modele]["periode"] == "PT3H" else 1.0)  # mm sur la période → mm/h
+        mo = RE_ID.match(cid)
+        g = g / duree_h(mo.group(3) if mo else MODELES[modele]["periode"])  # mm sur la période → mm/h
     return g
 
 
@@ -226,7 +244,7 @@ def direction_vent(u, v):
 
 def sonde(couv):
     """Un seul appel par modèle : vérifie clé, format, géoréférencement et valeur à Perpignan. À lancer avant un run complet."""
-    for modele in MODELES:
+    for modele in couv:
         ref = derniere_ref(couv[modele])
         valide = iso_ref(ref) + timedelta(hours=3)
         print(f"\n== sonde {modele} : run {ref}, échéance {valide:%d/%m %Hh} UTC")
@@ -328,10 +346,12 @@ def ecrire_lot(out, paires):
 # ── programme principal ───────────────────────────────────────────────
 def principal(args):
     if not FAUX:
-        for m in MODELES:
+        for m in (("aromepi",) if args.pi else PRINCIPAUX):
             if not cle_api(url_wcs(m, "")):
                 sys.exit(f"Clé API manquante pour {m} : définir MF_KEY_{m.upper()} (ou MF_API_KEY)")
-    couv = {m: couvertures(m) for m in MODELES}
+    if args.pi:
+        return principal_pi(args)
+    couv = {m: couvertures(m) for m in PRINCIPAUX}
     if args.discover:
         for m, c in couv.items():
             ref = derniere_ref(c)
@@ -342,7 +362,7 @@ def principal(args):
     if args.sonde:
         sonde(couv)
         return 0
-    refs = {m: derniere_ref(couv[m]) for m in MODELES}
+    refs = {m: derniere_ref(couv[m]) for m in PRINCIPAUX}
     if not refs["arome"] and not refs["arpege"]:
         print("Aucun run aux heures publiées (HEURES_RUN) : rien à faire.")
         return 0
@@ -415,8 +435,90 @@ def principal(args):
     return 0
 
 
+# ── AROME prévision immédiate : tuiles « pluie 15 min » publiées sur un site Pages séparé ──────────
+# Site séparé (PI_URL) : un déploiement Pages remplace tout le site, il ne faut pas effacer les tuiles AROME/ARPEGE.
+def derniere_ref_pi(couv):
+    refs = sorted({r for n, r, _, _ in couv if n in PARAMS["rain"]["pref"]})
+    return refs[-1] if refs else None
+
+
+def principal_pi(args):
+    couv = couvertures("aromepi")
+    if args.discover:
+        ref = derniere_ref_pi(couv)
+        print(f"\n== aromepi ({MODELES['aromepi']['service']}) — dernier run : {ref} — {len(couv)} couvertures")
+        for n in sorted({(n, p) for n, r, p, _ in couv if r == ref}):
+            print("  ", n[0], n[1] or "")
+        return 0
+    ref = derniere_ref_pi(couv)
+    if not ref:
+        avertir("AROME-PI : aucune couverture de pluie trouvée (voir --discover).")
+        return 0
+    if args.sonde:
+        cid = choisir(couv, "rain", ref, "aromepi")
+        valide = iso_ref(ref) + timedelta(minutes=60)
+        print(f"== sonde aromepi : run {ref}, couverture {cid}")
+        brut = telecharger("aromepi", cid, "rain", valide) if cid else None
+        if brut is None:
+            print("  refusé ou absent")
+            return 0
+        a, x0, y0, sx, sy = lire_tiff(brut)
+        g = echantillonner(a, x0, y0, sx, sy)
+        i, j = int(round((42.7 - LAT_MIN) / STEP)), int(round((2.9 - LON_MIN) / STEP))
+        print(f"  OK {len(brut) // 1024} Ko, grille {a.shape}, min {np.nanmin(a):.2f} max {np.nanmax(a):.2f}, Perpignan {g[i, j]:.2f} (mm sur la période)")
+        return 0
+    meta = lire_meta_pi(args.out)
+    if meta.get("ref") == {"aromepi": ref} and meta.get("complet", True) and not args.force:
+        print("AROME-PI : aucun nouveau run.", ref)
+        return 0
+    cid = choisir(couv, "rain", ref, "aromepi")
+    if not cid:
+        avertir("AROME-PI : couverture de pluie introuvable pour ce run.")
+        return 0
+    serie, echecs = {}, 0
+    d0 = iso_ref(ref)
+    for k in range(1, 25):                      # +15 min … +6 h
+        valide = d0 + timedelta(minutes=15 * k)
+        try:
+            g = grille("aromepi", cid, "rain", valide)
+        except Abandon:
+            raise
+        except Exception as e:  # noqa: BLE001
+            echecs += 1
+            print(f"  ! perdu : +{15 * k} min ({e})")
+            if echecs > 4:
+                raise Abandon("trop d'appels perdus")
+            continue
+        if g is not None:
+            serie[valide] = g
+    if len(serie) < 8:
+        avertir("AROME-PI : trop peu d'échéances, rien n'est publié.")
+        return 0
+    temps = sorted(serie)
+    paires = list(construire({"rain": serie}, temps, {"aromepi": ref}))
+    ecrire_lot(args.out, paires)
+    meta = {"ref": {"aromepi": ref}, "gen": datetime.now(timezone.utc).isoformat(), "echeances": len(temps), "complet": echecs == 0}
+    ecrire_lot(args.out, [("meta", json.dumps(meta).encode()), ("404.html", b"absent")])
+    print(f"AROME-PI : {len(paires)} tuiles, {len(temps)} échéances")
+    return 0
+
+
+def lire_meta_pi(out):
+    try:
+        url = os.environ.get("PI_URL", "").rstrip("/")
+        if url:
+            r = requests.get(url + "/meta", timeout=60)
+            return r.json() if r.status_code == 200 else {}
+        return json.load(open(os.path.join(out, "meta")))
+    except Exception:
+        return {}
+
+
 # ── faux serveur pour --selftest ──────────────────────────────────────
 def faux_get(url, params):
+    if "GetCapabilities" in url and "/aromepi/" in url:
+        ref = (datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)).strftime("%Y-%m-%dT%H.00.00Z")
+        return f"<c><wcs:CoverageId>TOTAL_PRECIPITATION__GROUND_OR_WATER_SURFACE___{ref}_PT15M</wcs:CoverageId></c>".encode()
     if "GetCapabilities" in url:
         ref = (datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) - timedelta(hours=3)).strftime("%Y-%m-%dT%H.00.00Z")
         ids = []
@@ -446,6 +548,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--discover", action="store_true")
     ap.add_argument("--sonde", action="store_true", help="un appel par modèle pour vérifier clé, format et valeurs")
+    ap.add_argument("--pi", action="store_true", help="AROME prévision immédiate (pluie 15 min), site séparé")
     ap.add_argument("--out", default="site")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--selftest", action="store_true")
@@ -453,7 +556,7 @@ if __name__ == "__main__":
     if a.selftest:
         FAUX = True
         HEURES_RUN.update(range(24))
-        a.out, a.force = a.out or "/tmp/previ_selftest", True
+        a.out, a.force = ("/tmp/previ_selftest_pi" if a.pi else "/tmp/previ_selftest"), True
         _dernier[0] = 1e18  # pas d'attente en test
         time.sleep = lambda s: None
     try:
